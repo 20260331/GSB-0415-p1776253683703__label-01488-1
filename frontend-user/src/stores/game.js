@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import { PLANTS, ZOMBIES } from '@/utils/gameConfig'
+import { PLANTS, ZOMBIES, WAVE_CONFIG, GAME_CONFIG } from '@/utils/gameConfig'
 
 export const useGameStore = defineStore('game', () => {
   // 游戏状态
@@ -180,7 +180,7 @@ export const useGameStore = defineStore('game', () => {
     const bulletCount = plant.type === 'repeater' ? 2 : 1
     
     for (let i = 0; i < bulletCount; i++) {
-      setTimeout(() => {
+      const createBullet = () => {
         bullets.value.push({
           id: Date.now() + Math.random(),
           row: plant.row,
@@ -189,7 +189,13 @@ export const useGameStore = defineStore('game', () => {
           speed: 5,
           isFrozen: plant.type === 'snowPea'
         })
-      }, i * 150)
+      }
+      
+      if (i === 0) {
+        createBullet()
+      } else {
+        setTimeout(createBullet, i * 150)
+      }
     }
   }
   
@@ -220,6 +226,193 @@ export const useGameStore = defineStore('game', () => {
   // 更新游戏时间
   function updateGameTime(delta) {
     gameTime.value += delta
+  }
+  
+  // 生成天空阳光
+  function spawnSkySun() {
+    if (gameTime.value - (lastSunDrop.value || 0) > GAME_CONFIG.sunDropInterval) {
+      const x = Math.random() * 660 + 70
+      spawnSun(x, -50, GAME_CONFIG.sunDropValue, false)
+      lastSunDrop.value = gameTime.value
+    }
+  }
+  
+  // 更新植物
+  function updatePlants() {
+    plants.value.forEach(plant => {
+      const config = PLANTS[plant.type]
+      if (!config) return
+      
+      if (plant.type === 'sunflower') {
+        if (gameTime.value - plant.lastAction > (config.sunInterval || 24000)) {
+          const x = plant.col * 80 + 70 + 40 + (Math.random() - 0.5) * 30
+          const y = plant.row * 80 + 16 + 10 + (Math.random() - 0.5) * 20
+          spawnSun(x, y, config.sunProduction, true)
+          plant.lastAction = gameTime.value
+        }
+      }
+      
+      if (config.damage && config.fireRate) {
+        const plantRightEdge = plant.col * 80 + 70 + 80
+        const hasZombieInRow = zombies.value.some(z => z.row === plant.row && z.x > plantRightEdge)
+        
+        if (hasZombieInRow && gameTime.value - plant.lastAction > config.fireRate) {
+          fireBullet(plant)
+          plant.lastAction = gameTime.value
+        }
+      }
+      
+      if (plant.type === 'cherryBomb' && !plant.exploded) {
+        plant.exploded = true
+        
+        setTimeout(() => {
+          zombies.value.forEach(zombie => {
+            const rowDiff = Math.abs(zombie.row - plant.row)
+            const colDiff = Math.abs(Math.floor((zombie.x - 70) / 80) - plant.col)
+            
+            if (rowDiff <= 1 && colDiff <= 1) {
+              zombie.health -= config.damage
+            }
+          })
+          removePlant(plant.id)
+        }, 300)
+      }
+    })
+  }
+  
+  // 更新僵尸
+  function updateZombies() {
+    zombies.value.forEach(zombie => {
+      const config = ZOMBIES[zombie.type]
+      if (!config) return
+      
+      const plantInFront = plants.value.find(p => {
+        if (p.row !== zombie.row) return false
+        
+        const plantX = p.col * 80 + 70 + 40
+        const distance = zombie.x - plantX
+        return distance >= -10 && distance <= 40
+      })
+      
+      if (plantInFront) {
+        zombie.isEating = true
+        if (gameTime.value - (zombie.lastAttack || 0) > config.attackRate) {
+          plantInFront.health -= config.damage
+          zombie.lastAttack = gameTime.value
+          
+          if (plantInFront.health <= 0) {
+            removePlant(plantInFront.id)
+          }
+        }
+      } else {
+        zombie.isEating = false
+        let speed = config.speed
+        if (zombie.isFrozen && gameTime.value < zombie.frozenUntil) {
+          speed *= 0.5
+        } else {
+          zombie.isFrozen = false
+        }
+        zombie.x -= speed
+      }
+      
+      if (zombie.health <= 0) {
+        removeZombie(zombie.id)
+      }
+    })
+  }
+  
+  // 更新子弹
+  function updateBullets() {
+    bullets.value.forEach(bullet => {
+      bullet.x += bullet.speed
+      
+      const hitZombie = zombies.value.find(z => {
+        if (z.row !== bullet.row) return false
+        
+        const distance = bullet.x - z.x
+        return distance >= -10 && distance <= 50
+      })
+      
+      if (hitZombie) {
+        hitZombie.health -= bullet.damage
+        
+        if (bullet.isFrozen) {
+          hitZombie.isFrozen = true
+          hitZombie.frozenUntil = gameTime.value + 5000
+        }
+        
+        removeBullet(bullet.id)
+      }
+      
+      if (bullet.x > 900) {
+        removeBullet(bullet.id)
+      }
+    })
+  }
+  
+  // 生成僵尸
+  function spawnZombiesWave() {
+    const waveConfig = WAVE_CONFIG[wave.value]
+    if (!waveConfig) return
+    
+    if (zombiesSpawnedInWave.value < waveConfig.count && 
+        gameTime.value - lastZombieSpawn.value > waveConfig.interval) {
+      const type = waveConfig.types[Math.floor(Math.random() * waveConfig.types.length)]
+      const row = Math.floor(Math.random() * 5)
+      spawnZombie(type, row, 1000)
+      zombiesSpawnedInWave.value++
+      lastZombieSpawn.value = gameTime.value
+    }
+    
+    if (zombiesSpawnedInWave.value >= waveConfig.count && zombies.value.length === 0) {
+      if (wave.value < 10) {
+        nextWave()
+      }
+    }
+  }
+  
+  // 清理过期阳光
+  function cleanupSuns() {
+    const expiredSuns = suns.value.filter(s => 
+      gameTime.value - s.createdAt > 15000
+    )
+    expiredSuns.forEach(s => {
+      const index = suns.value.findIndex(sun => sun.id === s.id)
+      if (index !== -1) {
+        suns.value.splice(index, 1)
+      }
+    })
+  }
+  
+  // 检查游戏状态
+  function checkGameState() {
+    const zombieReachedHouse = zombies.value.some(z => z.x < 0)
+    if (zombieReachedHouse) {
+      loseGame()
+      return
+    }
+    
+    const waveConfig = WAVE_CONFIG[wave.value]
+    if (wave.value === 10 && 
+        waveConfig &&
+        zombiesSpawnedInWave.value >= waveConfig.count &&
+        zombies.value.length === 0) {
+      winGame()
+    }
+  }
+  
+  // 主游戏更新循环
+  function updateGame(delta) {
+    if (!isPlaying.value) return
+    
+    updateGameTime(delta)
+    spawnSkySun()
+    updatePlants()
+    updateZombies()
+    updateBullets()
+    spawnZombiesWave()
+    cleanupSuns()
+    checkGameState()
   }
   
   return {
@@ -262,6 +455,14 @@ export const useGameStore = defineStore('game', () => {
     winGame,
     loseGame,
     nextWave,
-    updateGameTime
+    updateGameTime,
+    spawnSkySun,
+    updatePlants,
+    updateZombies,
+    updateBullets,
+    spawnZombiesWave,
+    cleanupSuns,
+    checkGameState,
+    updateGame
   }
 })
