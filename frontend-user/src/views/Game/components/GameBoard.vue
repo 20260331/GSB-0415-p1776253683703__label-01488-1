@@ -74,7 +74,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, onMounted, onUnmounted, watch } from 'vue'
 import { useGameStore } from '@/stores/game'
 import { PLANTS, ZOMBIES, WAVE_CONFIG, GAME_CONFIG } from '@/utils/gameConfig'
 import { ElMessage } from 'element-plus'
@@ -128,233 +128,95 @@ const update = (currentTime) => {
   const delta = currentTime - lastTime
   lastTime = currentTime
   
-  gameStore.updateGameTime(delta)
-  spawnSkySun()
-  updatePlants()
-  updateZombies()
-  updateBullets()
-  spawnZombies()
-  cleanupSuns()
-  checkGameState()
+  // 核心战斗逻辑已移到store，此处仅调用step方法
+  const explodedBombs = gameStore.step(delta)
+  
+  // 仅处理UI相关的爆炸特效
+  explodedBombs.forEach(plant => {
+    const explosionId = Date.now() + Math.random()
+    explosions.value.push({
+      id: explosionId,
+      row: plant.row,
+      col: plant.col
+    })
+    
+    setTimeout(() => {
+      const index = explosions.value.findIndex(e => e.id === explosionId)
+      if (index !== -1) {
+        explosions.value.splice(index, 1)
+      }
+    }, 600)
+  })
   
   gameLoop = requestAnimationFrame(update)
 }
 
-const spawnSkySun = () => {
-  if (gameStore.gameTime - (gameStore.lastSunDrop || 0) > GAME_CONFIG.sunDropInterval) {
-    // 草坪区域：左边距70px + 9列 * 80px = 790px
-    // 阳光宽度60px，范围 70 到 730
-    const x = Math.random() * 660 + 70
-    gameStore.spawnSun(x, -50, GAME_CONFIG.sunDropValue, false)
-    gameStore.lastSunDrop = gameStore.gameTime
-  }
-}
 
-const updatePlants = () => {
-  gameStore.plants.forEach(plant => {
-    const config = PLANTS[plant.type]
-    if (!config) return
-    
-    if (plant.type === 'sunflower') {
-      if (gameStore.gameTime - plant.lastAction > (config.sunInterval || 24000)) {
-        // 固定80px格子大小，阳光从向日葵上方产生
-        // 添加随机偏移避免多个阳光重叠
-        const x = plant.col * 80 + 70 + 40 + (Math.random() - 0.5) * 30  // 左右随机偏移15px
-        const y = plant.row * 80 + 16 + 10 + (Math.random() - 0.5) * 20  // 上下随机偏移10px
-        gameStore.spawnSun(x, y, config.sunProduction, true)
-        plant.lastAction = gameStore.gameTime
-      }
-    }
-    
-    if (config.damage && config.fireRate) {
-      // 检测僵尸是否在该行且在植物右侧
-      const plantRightEdge = plant.col * 80 + 70 + 80
-      const hasZombieInRow = gameStore.zombies.some(z => z.row === plant.row && z.x > plantRightEdge)
-      
-      if (hasZombieInRow && gameStore.gameTime - plant.lastAction > config.fireRate) {
-        gameStore.fireBullet(plant)
-        plant.lastAction = gameStore.gameTime
-      }
-    }
-    
-    if (plant.type === 'cherryBomb' && !plant.exploded) {
-      plant.exploded = true
-      
-      // 添加爆炸效果
-      const explosionId = Date.now() + Math.random()
-      explosions.value.push({
-        id: explosionId,
-        row: plant.row,
-        col: plant.col
-      })
-      
-      // 0.6秒后移除爆炸效果
-      setTimeout(() => {
-        const index = explosions.value.findIndex(e => e.id === explosionId)
-        if (index !== -1) {
-          explosions.value.splice(index, 1)
-        }
-      }, 600)
-      
-      // 延迟爆炸伤害，让玩家看到效果
-      setTimeout(() => {
-        gameStore.zombies.forEach(zombie => {
-          const rowDiff = Math.abs(zombie.row - plant.row)
-          const colDiff = Math.abs(Math.floor((zombie.x - 70) / 80) - plant.col)
-          
-          if (rowDiff <= 1 && colDiff <= 1) {
-            zombie.health -= config.damage
-          }
-        })
-        gameStore.removePlant(plant.id)
-      }, 300)
-    }
-  })
-}
 
-const updateZombies = () => {
-  gameStore.zombies.forEach(zombie => {
-    const config = ZOMBIES[zombie.type]
-    if (!config) return
-    
-    // 检查前方是否有植物
-    const plantInFront = gameStore.plants.find(p => {
-      if (p.row !== zombie.row) return false
-      
-      const plantX = p.col * 80 + 70 + 40  // 植物中心 X 坐标
-      const distance = zombie.x - plantX
-      return distance >= -10 && distance <= 40
-    })
-    
-    if (plantInFront) {
-      zombie.isEating = true
-      if (gameStore.gameTime - (zombie.lastAttack || 0) > config.attackRate) {
-        plantInFront.health -= config.damage
-        zombie.lastAttack = gameStore.gameTime
-        
-        if (plantInFront.health <= 0) {
-          gameStore.removePlant(plantInFront.id)
-        }
-      }
-    } else {
-      zombie.isEating = false
-      let speed = config.speed
-      if (zombie.isFrozen && gameStore.gameTime < zombie.frozenUntil) {
-        speed *= 0.5
-      } else {
-        zombie.isFrozen = false
-      }
-      zombie.x -= speed
-    }
-    
-    if (zombie.health <= 0) {
-      gameStore.removeZombie(zombie.id)
-    }
-  })
-}
-
-const updateBullets = () => {
-  gameStore.bullets.forEach(bullet => {
-    bullet.x += bullet.speed
-    
-    // 优化碰撞检测：扩大范围以确保能命中正在吃植物的僵尸
-    const hitZombie = gameStore.zombies.find(z => {
-      if (z.row !== bullet.row) return false
-      
-      // 子弹从左向右飞，僵尸从右向左走
-      // 扩大碰撞范围，确保能命中正在吃植物的僵尸（distance可能达到40）
-      const distance = bullet.x - z.x
-      return distance >= -10 && distance <= 50  // 扩大到50，覆盖吃植物状态的僵尸
-    })
-    
-    if (hitZombie) {
-      hitZombie.health -= bullet.damage
-      
-      if (bullet.isFrozen) {
-        hitZombie.isFrozen = true
-        hitZombie.frozenUntil = gameStore.gameTime + 5000
-      }
-      
-      gameStore.removeBullet(bullet.id)
-    }
-    
-    if (bullet.x > 900) {
-      gameStore.removeBullet(bullet.id)
-    }
-  })
-}
-
-const spawnZombies = () => {
-  const waveConfig = WAVE_CONFIG[gameStore.wave]
-  if (!waveConfig) return
+// 樱桃炸弹爆炸效果逻辑留在组件（仅UI相关）
+const handleCherryBombExplosion = (plant) => {
+  plant.exploded = true
   
-  if (gameStore.zombiesSpawnedInWave < waveConfig.count && 
-      gameStore.gameTime - gameStore.lastZombieSpawn > waveConfig.interval) {
-    const type = waveConfig.types[Math.floor(Math.random() * waveConfig.types.length)]
-    const row = Math.floor(Math.random() * 5)
-    // 僵尸从最右侧出现（警告标志位置）
-    // 考虑到僵尸渲染时会减去70px，使用更大的值
-    gameStore.spawnZombie(type, row, 1000)
-    gameStore.zombiesSpawnedInWave++
-    gameStore.lastZombieSpawn = gameStore.gameTime
-  }
+  const explosionId = Date.now() + Math.random()
+  explosions.value.push({
+    id: explosionId,
+    row: plant.row,
+    col: plant.col
+  })
   
-  if (gameStore.zombiesSpawnedInWave >= waveConfig.count && gameStore.zombies.length === 0) {
-    if (gameStore.wave < 10) {
-      gameStore.nextWave()
-      ElMessage({
-        message: `第 ${gameStore.wave} 波僵尸来袭！`,
-        type: 'warning',
-        duration: 2000
-      })
-    }
-  }
-}
-
-const cleanupSuns = () => {
-  // 增加阳光存在时间到15秒，给玩家更多时间收集
-  const expiredSuns = gameStore.suns.filter(s => 
-    gameStore.gameTime - s.createdAt > 15000
-  )
-  expiredSuns.forEach(s => {
-    const index = gameStore.suns.findIndex(sun => sun.id === s.id)
+  setTimeout(() => {
+    const index = explosions.value.findIndex(e => e.id === explosionId)
     if (index !== -1) {
-      gameStore.suns.splice(index, 1)
+      explosions.value.splice(index, 1)
+    }
+  }, 600)
+  
+  setTimeout(() => {
+    gameStore.zombies.forEach(zombie => {
+      const rowDiff = Math.abs(zombie.row - plant.row)
+      const colDiff = Math.abs(Math.floor((zombie.x - 70) / 80) - plant.col)
+      
+      if (rowDiff <= 1 && colDiff <= 1) {
+        zombie.health -= PLANTS.cherryBomb.damage
+      }
+    })
+    gameStore.removePlant(plant.id)
+  }, 300)
+}
+
+
+
+
+
+// 樱桃炸弹处理放在update回调中
+const processCherryBombs = () => {
+  gameStore.plants.forEach(plant => {
+    if (plant.type === 'cherryBomb' && !plant.exploded) {
+      handleCherryBombExplosion(plant)
     }
   })
 }
 
-const checkGameState = () => {
-  const zombieReachedHouse = gameStore.zombies.some(z => z.x < 0)
-  if (zombieReachedHouse) {
-    gameStore.loseGame()
-    return
+// 监听波数变化，显示提示
+watch(() => gameStore.wave, (newWave) => {
+  if (newWave === 1) {
+    ElMessage({
+      message: '第 1 波僵尸来袭！准备好防御！',
+      type: 'warning',
+      duration: 3000
+    })
+  } else {
+    ElMessage({
+      message: `第 ${newWave} 波僵尸来袭！`,
+      type: 'warning',
+      duration: 2000
+    })
   }
-  
-  // 修复：第10波所有僵尸已生成且全部被消灭，游戏胜利
-  const waveConfig = WAVE_CONFIG[gameStore.wave]
-  if (gameStore.wave === 10 && 
-      waveConfig &&
-      gameStore.zombiesSpawnedInWave >= waveConfig.count &&
-      gameStore.zombies.length === 0) {
-    gameStore.winGame()
-  }
-}
+})
 
 onMounted(() => {
   lastTime = performance.now()
   gameLoop = requestAnimationFrame(update)
-  
-  // 游戏开始时显示第一波提示
-  setTimeout(() => {
-    if (gameStore.isPlaying) {
-      ElMessage({
-        message: '第 1 波僵尸来袭！准备好防御！',
-        type: 'warning',
-        duration: 3000
-      })
-    }
-  }, 1000)
 })
 
 onUnmounted(() => {
