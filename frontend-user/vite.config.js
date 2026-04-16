@@ -36,5 +36,16 @@ export default defineConfig({
         drop_debugger: true
       }
     }
+  },
+  test: {
+    globals: true,
+    environment: 'jsdom',
+    setupFiles: [],
+    coverage: {
+      provider: 'v8',
+      reporter: ['text', 'json', 'html'],
+      include: ['src/**/*.js', 'src/**/*.vue'],
+      exclude: ['src/main.js', 'src/router/**']
+    }
   }
 })
