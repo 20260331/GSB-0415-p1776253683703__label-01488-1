@@ -8,6 +8,14 @@ const __dirname = dirname(__filename)
 
 export default defineConfig({
   plugins: [vue()],
+  test: {
+    globals: true,
+    environment: 'happy-dom',
+    alias: {
+      '@': resolve(__dirname, 'src')
+    },
+    css: true
+  },
   resolve: {
     alias: {
       '@': resolve(__dirname, 'src')
